@@ -5,6 +5,7 @@ import time
 import math
 import requests
 import base64
+import hashlib
 import threading
 import random
 import tkinter as tk
@@ -18,15 +19,20 @@ root = tk.Tk()
 SCREEN_WIDTH = root.winfo_screenwidth()
 SCREEN_HEIGHT = root.winfo_screenheight()
 root.destroy()
-FRAME_WIDTH, FRAME_HEIGHT = SCREEN_WIDTH, SCREEN_HEIGHT
+
+# Keep simulation and drawing below native display resolution. The final frame
+# is upscaled once before it is shown.
+FRAME_WIDTH, FRAME_HEIGHT = 1280, 720
+CAMERA_WIDTH, CAMERA_HEIGHT = 640, 480
 
 # ---------------------------
 # Settings
 # ---------------------------
 SPAWN_INTERVAL = 1
-BUTTERFLY_SIZE = 90
+BUTTERFLY_SIZE = 70
 MAX_BUTTERFLIES = 20
-MAX_CACHED_BUTTERFLIES = 15
+MAX_CACHED_BUTTERFLIES = 30
+FLAP_FRAME_COUNT = 8
 API_URL = "https://vlinder-world.onrender.com/api/butterflies"
 API_FETCH_INTERVAL = 15
 
@@ -109,7 +115,7 @@ def fetch_butterflies():
         added = 0
         for b in data:
             img_str = b.get("image") or b.get("img") or b.get("url")
-            if not img_str or img_str in butterfly_sources:
+            if not img_str:
                 continue
             try:
                 if img_str.startswith("data:image"):
@@ -121,8 +127,11 @@ def fetch_butterflies():
                 if img is None:
                     continue
                 img = cv2.resize(img, (BUTTERFLY_SIZE, BUTTERFLY_SIZE))
+                image_id = hashlib.sha1(img.tobytes()).hexdigest()
+                if image_id in butterfly_sources:
+                    continue
                 butterfly_images.append(img)
-                butterfly_sources.append(img_str)
+                butterfly_sources.append(image_id)
                 added += 1
                 if len(butterfly_images) > MAX_CACHED_BUTTERFLIES:
                     butterfly_images.pop(0)
@@ -225,7 +234,7 @@ def build_background(w, h):
     bg = cv2.imread(path, cv2.IMREAD_UNCHANGED)
 
     if bg is None:
-        print("⚠️ background.png not found, using fallback color")
+        print("background.png not found, using fallback color")
         bg = np.zeros((h, w, 3), dtype=np.uint8)
         bg[:] = (15, 45, 10)
         return bg
@@ -247,6 +256,10 @@ BACKGROUND = build_background(FRAME_WIDTH, FRAME_HEIGHT)
 # Hand detection
 # ---------------------------
 cap = cv2.VideoCapture(0)
+cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+cap.set(cv2.CAP_PROP_FPS, 30)
+cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
 # Hide cursor on start (Windows & Linux compatible)
 def hide_cursor():
@@ -278,7 +291,8 @@ try:
         static_image_mode=False,
         min_detection_confidence=0.7,
         min_tracking_confidence=0.7,
-        max_num_hands=4
+        max_num_hands=2,
+        model_complexity=0
     ) as hands:
 
         while True:
@@ -290,9 +304,9 @@ try:
                 if not ret:
                     continue
 
-                h_cam, w_cam  = frame.shape[:2]
-                scale         = FRAME_HEIGHT / h_cam
-                frame_resized = cv2.resize(frame, (int(w_cam * scale), FRAME_HEIGHT))
+                frame_resized = cv2.resize(
+                    frame, (CAMERA_WIDTH, CAMERA_HEIGHT), interpolation=cv2.INTER_AREA
+                )
                 #frame_resized = cv2.flip(frame_resized, -1)  # Draai camera 180 graden
                 rgb_frame     = cv2.cvtColor(frame_resized, cv2.COLOR_BGR2RGB)
                 results       = hands.process(rgb_frame)
@@ -304,7 +318,7 @@ try:
                         # Sla alle hand landmarks op voor later gebruik
                         landmarks_xy = []
                         for lm in hand_landmarks.landmark:
-                            x = int(lm.x * frame_resized.shape[1] * (FRAME_WIDTH / frame_resized.shape[1]))
+                            x = int(lm.x * FRAME_WIDTH)
                             y = int(lm.y * FRAME_HEIGHT)
                             hand_points.append((x, y))
                             landmarks_xy.append((x, y))
@@ -318,9 +332,7 @@ try:
                                 cv2.line(canvas, pt1, pt2, (75, 100, 130), 8)
                         
                         # Teken gevulde cirkels op alle landmarks zonder randjes
-                        for lm in hand_landmarks.landmark:
-                            x = int(lm.x * frame_resized.shape[1] * (FRAME_WIDTH / frame_resized.shape[1]))
-                            y = int(lm.y * FRAME_HEIGHT)
+                        for x, y in landmarks_xy:
                             cv2.circle(canvas, (x, y), 2, (75, 100, 130), -1)
                         
                         # Teken een lijn tussen punt 5 (wijsvinger MCP) en punt 2 (duim PIP)
@@ -373,12 +385,42 @@ try:
                         x = random.randint(100, FRAME_WIDTH - 100)
                         y = random.randint(100, FRAME_HEIGHT - 100)
                     
+                    # Prefer a butterfly image that is not already active.
+                    active_sources = {b['source'] for b in butterflies}
+                    available_butterflies = [
+                        (source, img)
+                        for source, img in zip(butterfly_sources, butterfly_images)
+                        if source not in active_sources
+                    ]
+                    butterfly_source, butterfly_img = random.choice(
+                        available_butterflies
+                    )
+
+                    # Precompute the small set of wing-flap sizes once per butterfly.
+                    flap_frames = tuple(
+                        cv2.resize(
+                            butterfly_img,
+                            (
+                                max(1, int(butterfly_img.shape[1] * (
+                                    1 + FLAP_AMPLITUDE * math.sin(
+                                        2 * math.pi * index / FLAP_FRAME_COUNT
+                                    )
+                                ))),
+                                butterfly_img.shape[0],
+                            ),
+                            interpolation=cv2.INTER_LINEAR,
+                        )
+                        for index in range(FLAP_FRAME_COUNT)
+                    )
+
                     # Spawn vlinder
                     butterflies.append({
                         'x': float(x), 'y': float(y),
                         'vx': random.uniform(-2, 2),
                         'vy': random.uniform(-2, 2),
-                        'img': random.choice(butterfly_images),
+                        'img': butterfly_img,
+                        'source': butterfly_source,
+                        'flap_frames': flap_frames,
                         'phase': random.uniform(0, 2 * math.pi),
                         'born': time.time()
                     })
@@ -457,24 +499,26 @@ try:
                 # Draw butterflies
                 # ---------------------------
                 for b in butterflies:
-                    img   = b['img']
+                    flap_index = int(
+                        (math.sin(2 * math.pi * FLAP_SPEED * t + b['phase']) + 1)
+                        * 0.5 * (FLAP_FRAME_COUNT - 1)
+                    )
+                    img   = b['flap_frames'][flap_index]
                     h, w  = img.shape[:2]
-                    flap  = 1 + FLAP_AMPLITUDE * math.sin(2 * math.pi * FLAP_SPEED * t + b['phase'])
-                    new_w = max(1, int(w * flap))
-                    img_flap = cv2.resize(img, (new_w, h), interpolation=cv2.INTER_LINEAR)
+                    new_w = w
                     x1 = int(b['x'] - new_w / 2)
                     y1 = int(b['y'] - h / 2)
                     x2, y2 = x1 + new_w, y1 + h
                     if 0 <= x1 < FRAME_WIDTH and 0 <= y1 < FRAME_HEIGHT and x2 <= FRAME_WIDTH and y2 <= FRAME_HEIGHT:
-                        if img_flap.shape[2] == 4:
-                            alpha = img_flap[:, :, 3] / 255.0
+                        if img.shape[2] == 4:
+                            alpha = img[:, :, 3] / 255.0
                             for c in range(3):
                                 canvas[y1:y2, x1:x2, c] = (
-                                    alpha * img_flap[:, :, c]
+                                    alpha * img[:, :, c]
                                     + (1 - alpha) * canvas[y1:y2, x1:x2, c]
                                 )
                         else:
-                            canvas[y1:y2, x1:x2] = img_flap
+                            canvas[y1:y2, x1:x2] = img
 
                 # ---------------------------
                 # Draw daisy particles
@@ -517,7 +561,10 @@ try:
                                 font, font_scale, (200, 240, 210), thickness_txt, cv2.LINE_AA)
                     cv2.addWeighted(text_layer, prompt_alpha, canvas, 1 - prompt_alpha, 0, canvas)
 
-                cv2.imshow("Butterfly Garden", canvas)
+                display_frame = cv2.resize(
+                    canvas, (SCREEN_WIDTH, SCREEN_HEIGHT), interpolation=cv2.INTER_LINEAR
+                )
+                cv2.imshow("Butterfly Garden", display_frame)
                 key = cv2.waitKey(1)
                 if key == ord("q") or key == 27:
                     break
